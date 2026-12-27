@@ -184,6 +184,40 @@ jobs:
             done || true
           fi
 
+      - name: Push logs to App Live Logs
+        if: always()
+        run: |
+          if [ -z "$WORKER_CALLBACK_URL" ] || [ -z "$RUNNER_CALLBACK_SECRET" ]; then
+            exit 0
+          fi
+          python3 - << 'PY'
+          import json, os, urllib.request
+          base = os.environ["WORKER_CALLBACK_URL"].rstrip("/")
+          secret = os.environ["RUNNER_CALLBACK_SECRET"]
+          tid = os.environ["TASK_ID"]
+          url = f"{base}/api/runner/tasks/{tid}/log"
+          lines = []
+          for path in ("logs/runner.log", "logs/agent.log"):
+              if os.path.exists(path):
+                  with open(path, "r", encoding="utf-8", errors="replace") as f:
+                      for ln in f:
+                          s = ln.rstrip()
+                          if s:
+                              lines.append(s[:1000])
+          for s in lines[-80:]:
+              lvl = "error" if any(k in s.lower() for k in ("error:", "failed", "traceback", "exception")) else "info"
+              req = urllib.request.Request(
+                  url,
+                  data=json.dumps({"level": lvl, "source": "github_actions", "message": s}).encode("utf-8"),
+                  headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  urllib.request.urlopen(req, timeout=10).read()
+              except Exception:
+                  pass
+          PY
+
       - name: Report final status to Worker/Supabase
         if: always()
         run: |
