@@ -3,7 +3,8 @@
   "lessons": [
     "Prefer patch_file over write_file for existing scripts to minimize token usage.",
     "Always run visual_check after rendering any video or image output.",
-    "Failed: LLM providers unavailable: All providers failed: custom#1/fastino/gliner2-pii: net: HTTPSConnectionPool(host='integrate.api.nvidia.com', port=443): Re"
+    "Failed: LLM providers unavailable: All providers failed: custom#1/fastino/gliner2-pii: net: HTTPSConnectionPool(host='integrate.api.nvidia.com', port=443): Re",
+    "Failed: LLM providers unavailable: All providers failed: gemini#1/gemini-3.8-flash: server: HTTP 503: {\n  \"error\": {\n    \"code\": 503,\n    \"message\": \"This mod"
   ],
   "runs": [
     {
@@ -11,6 +12,12 @@
       "task": "Read the repo and write a short 5-line summary to outputs/test_summary.md",
       "status": "failed",
       "summary": "LLM providers unavailable: All providers failed: custom#1/fastino/gliner2-pii: net: HTTPSConnectionPool(host='integrate.api.nvidia.com', port=443): Read timed out. (read timeout=150)"
+    },
+    {
+      "timestamp": "2026-12-27T18:27:56Z",
+      "task": "Read the repo and write a short 5-line summary to outputs/test_summary.md",
+      "status": "failed",
+      "summary": "LLM providers unavailable: All providers failed: gemini#1/gemini-3.8-flash: server: HTTP 503: {\n  \"error\": {\n    \"code\": 503,\n    \"message\": \"This model is currently experiencing high demand. Spikes in de | gemini#1/gemini-3.8-"
     }
   ]
 }
