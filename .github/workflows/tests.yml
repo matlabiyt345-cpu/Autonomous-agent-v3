@@ -1,0 +1,16 @@
+name: Agent self-tests
+on:
+  push:
+    paths: ["agent/**", "tests/**", ".claude/**", ".github/workflows/**"]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -r requirements-dev.txt
+      - run: git config --global user.email ci@example.com && git config --global user.name ci
+      - run: python -m pytest -q
+      - run: python tests/engine/test_llm.py && python tests/engine/test_tools.py && python tests/engine/test_agent_e2e.py

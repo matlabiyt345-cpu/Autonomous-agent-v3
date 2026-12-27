@@ -1,0 +1,3 @@
+-r requirements.txt
+pytest>=8.0
+# Claude Code CLI is installed with npm in the workflow (pinned to 2.1.19).

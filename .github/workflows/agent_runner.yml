@@ -1,0 +1,132 @@
+name: Autonomous AI Agent Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "Task instruction for the agent"
+        required: true
+        type: string
+      engine:
+        description: "auto = Claude Code CLI when a DeepSeek/Anthropic key exists (falls back to built-in), else built-in"
+        required: false
+        default: "auto"
+        type: choice
+        options: [auto, claude-code, builtin]
+      mode:
+        description: "Model preference (strong = deepseek-v4-pro / gemini pro / opus)"
+        required: false
+        default: "auto"
+        type: choice
+        options: [auto, deepseek, gemini, groq, fast, strong]
+      git_mode:
+        description: "built-in engine: pr = branch + commit + pull request; none = leave files in outputs/"
+        required: false
+        default: "pr"
+        type: choice
+        options: [pr, none]
+
+  repository_dispatch:
+    types: [telegram_command]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: autonomous-agent-main
+  cancel-in-progress: false
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Claude Code CLI (pinned)
+        run: npm install -g @anthropic-ai/claude-code@2.1.19
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Ensure FFmpeg is available
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+
+      - name: Run autonomous agent
+        env:
+          TASK_PROMPT: ${{ github.event.inputs.task || github.event.client_payload.task }}
+          ENGINE: ${{ github.event.inputs.engine || github.event.client_payload.engine || 'auto' }}
+          LLM_MODE: ${{ github.event.inputs.mode || github.event.client_payload.mode || 'auto' }}
+          AGENT_GIT_MODE: ${{ github.event.inputs.git_mode || github.event.client_payload.git_mode || 'pr' }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          API_KEYS: ${{ secrets.API_KEYS }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          CLOUDFLARE_URL: ${{ secrets.CLOUDFLARE_URL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          MAX_BUDGET_USD: "2.00"
+        run: python -m agent.entry
+
+      - name: Save code changes as a patch
+        if: always()
+        run: |
+          git add -N . || true
+          git diff "${GITHUB_SHA}" > agent_changes.patch || true
+
+      - name: Upload outputs and patch
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-outputs
+          path: |
+            agent_changes.patch
+            outputs/**
+            *.mp4
+            *.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Commit agent memory (always on the base branch, never an agent PR branch)
+        if: always()
+        run: |
+          mkdir -p /tmp/mem
+          for f in memory.md agent_memory.json; do [ -f "$f" ] && cp "$f" /tmp/mem/; done
+          ls /tmp/mem/* >/dev/null 2>&1 || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -f "${GITHUB_REF_NAME}" || exit 0
+          cp /tmp/mem/* .
+          git add memory.md agent_memory.json 2>/dev/null || true
+          if ! git diff --staged --quiet; then
+            git commit -m "chore(memory): update agent memory [skip ci]"
+            for i in 1 2 3; do
+              git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}" && break
+              sleep 3
+            done || true
+          fi

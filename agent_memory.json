@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "lessons": [
+    "Prefer patch_file over write_file for existing scripts to minimize token usage.",
+    "Always run visual_check after rendering any video or image output."
+  ],
+  "runs": []
+}

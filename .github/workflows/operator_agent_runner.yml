@@ -1,0 +1,205 @@
+name: Personal Operator Agent Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: "Unique Task ID from Supabase"
+        required: true
+        type: string
+      prompt:
+        description: "Natural-language task prompt"
+        required: true
+        type: string
+      engine:
+        description: "auto = Claude Code CLI when DeepSeek/Anthropic key exists, else built-in"
+        required: false
+        default: "auto"
+        type: string
+      mode:
+        description: "Model preference (auto, deepseek, gemini, groq, fast, strong)"
+        required: false
+        default: "auto"
+        type: string
+      git_mode:
+        description: "pr = branch + commit + PR; none = leave files in outputs/"
+        required: false
+        default: "pr"
+        type: string
+      provider:
+        description: "AI provider label (optional)"
+        required: false
+        default: ""
+        type: string
+      model:
+        description: "Model override (optional)"
+        required: false
+        default: ""
+        type: string
+      workflow_timeout_minutes:
+        description: "GitHub Actions job timeout (max 360 = 6 hours)"
+        required: false
+        default: "360"
+        type: string
+      agent_timeout_seconds:
+        description: "Internal agent execution timeout (must be < workflow timeout)"
+        required: false
+        default: "21000"
+        type: string
+
+concurrency:
+  group: operator-task-${{ github.event.inputs.task_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  execute-agent:
+    runs-on: ubuntu-latest
+    # GitHub-hosted runner max = 360 min (6 hours).
+    # Synchronized with AGENT_TIMEOUT_SECONDS in agent/run.py (5m safety buffer for uploads).
+    timeout-minutes: 360
+
+    env:
+      TASK_ID: ${{ github.event.inputs.task_id }}
+      TASK_PROMPT: ${{ github.event.inputs.prompt }}
+      ENGINE: ${{ github.event.inputs.engine || 'auto' }}
+      LLM_MODE: ${{ github.event.inputs.mode || 'auto' }}
+      AGENT_GIT_MODE: ${{ github.event.inputs.git_mode || 'pr' }}
+      WORKFLOW_TIMEOUT_MINUTES: ${{ github.event.inputs.workflow_timeout_minutes || '360' }}
+      AGENT_TIMEOUT_SECONDS: ${{ github.event.inputs.agent_timeout_seconds || '21000' }}
+      MAX_BUDGET_USD: "2.00"
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      API_KEYS: ${{ secrets.API_KEYS }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      CLOUDFLARE_URL: ${{ secrets.CLOUDFLARE_URL }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      WORKER_CALLBACK_URL: ${{ secrets.WORKER_CALLBACK_URL }}
+      RUNNER_CALLBACK_SECRET: ${{ secrets.RUNNER_CALLBACK_SECRET }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Claude Code CLI (pinned)
+        run: npm install -g @anthropic-ai/claude-code@2.1.19
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Ensure FFmpeg is available
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+
+      - name: Report task started to Worker/Supabase
+        run: |
+          if [ -z "$WORKER_CALLBACK_URL" ] || [ -z "$RUNNER_CALLBACK_SECRET" ]; then
+            exit 0
+          fi
+          curl -fsSL -X POST "$WORKER_CALLBACK_URL/api/runner/tasks/$TASK_ID/status"             -H "Authorization: Bearer $RUNNER_CALLBACK_SECRET"             -H "Content-Type: application/json"             -d "{\"status\":\"running\",\"github_run_id\":${{ github.run_id }},\"github_run_url\":\"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\"}" || true
+
+      - name: Run autonomous-agent-v3 (synchronized dual timeout)
+        id: run_agent
+        continue-on-error: true
+        run: |
+          mkdir -p outputs logs
+          WF_MIN="${WORKFLOW_TIMEOUT_MINUTES:-360}"
+          AGENT_SEC="${AGENT_TIMEOUT_SECONDS:-21000}"
+          MAX_SAFE_SEC=$(( (WF_MIN - 5) * 60 ))
+          if [ "$MAX_SAFE_SEC" -lt 60 ]; then MAX_SAFE_SEC=60; fi
+          if [ "$AGENT_SEC" -gt "$MAX_SAFE_SEC" ]; then
+            echo "Clamping AGENT_TIMEOUT_SECONDS from $AGENT_SEC to $MAX_SAFE_SEC (5m upload buffer)" | tee -a logs/runner.log
+            AGENT_SEC="$MAX_SAFE_SEC"
+          fi
+          export AGENT_TIMEOUT_SECONDS="$AGENT_SEC"
+          export OPERATOR_TIMEOUT="$AGENT_SEC"
+          echo "Task $TASK_ID | engine=$ENGINE | mode=$LLM_MODE | WF=${WF_MIN}m | Agent=${AGENT_SEC}s" | tee -a logs/runner.log
+
+          timeout --signal=TERM --kill-after=30 "$AGENT_SEC"             python -m agent.entry 2>&1 | tee -a logs/agent.log
+          EXIT_CODE=${PIPESTATUS[0]}
+          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+          exit "$EXIT_CODE"
+
+      - name: Save code changes as patch
+        if: always()
+        run: |
+          git add -N . || true
+          git diff "${GITHUB_SHA}" > agent_changes.patch || true
+
+      - name: Upload outputs, patch, and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: operator-result-${{ github.event.inputs.task_id }}
+          path: |
+            agent_changes.patch
+            outputs/**
+            logs/**
+            *.mp4
+            *.png
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Commit agent memory (base branch only)
+        if: always()
+        run: |
+          mkdir -p /tmp/mem
+          for f in memory.md agent_memory.json; do [ -f "$f" ] && cp "$f" /tmp/mem/; done
+          ls /tmp/mem/* >/dev/null 2>&1 || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -f "${GITHUB_REF_NAME}" || exit 0
+          cp /tmp/mem/* .
+          git add memory.md agent_memory.json 2>/dev/null || true
+          if ! git diff --staged --quiet; then
+            git commit -m "chore(memory): update agent memory [skip ci]"
+            for i in 1 2 3; do
+              git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}" && break
+              sleep 3
+            done || true
+          fi
+
+      - name: Report final status to Worker/Supabase
+        if: always()
+        run: |
+          if [ -z "$WORKER_CALLBACK_URL" ] || [ -z "$RUNNER_CALLBACK_SECRET" ]; then
+            exit 0
+          fi
+          CODE="${{ steps.run_agent.outputs.exit_code || 1 }}"
+          if [ "$CODE" = "0" ]; then
+            STATUS="completed"
+            VERIFIED=true
+          elif [ "$CODE" = "124" ]; then
+            STATUS="timed_out"
+            VERIFIED=false
+          else
+            STATUS="failed"
+            VERIFIED=false
+          fi
+          SUMMARY="autonomous-agent-v3 exited with code $CODE (WF=${WORKFLOW_TIMEOUT_MINUTES}m, Agent=${AGENT_TIMEOUT_SECONDS}s)."
+          curl -fsSL -X POST "$WORKER_CALLBACK_URL/api/runner/tasks/$TASK_ID/status"             -H "Authorization: Bearer $RUNNER_CALLBACK_SECRET"             -H "Content-Type: application/json"             -d "{\"status\":\"$STATUS\",\"result_verified\":$VERIFIED,\"result_summary\":\"$SUMMARY\"}" || true
