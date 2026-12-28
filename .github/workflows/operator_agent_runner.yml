@@ -117,11 +117,29 @@ jobs:
           fi
 
       - name: Report task started to Worker/Supabase
+        env:
+          GH_RUN_ID: ${{ github.run_id }}
+          GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [ -z "$WORKER_CALLBACK_URL" ] || [ -z "$RUNNER_CALLBACK_SECRET" ]; then
+            echo "WARNING: WORKER_CALLBACK_URL or RUNNER_CALLBACK_SECRET missing; skipping start callback."
             exit 0
           fi
-          curl -fsSL -X POST "$WORKER_CALLBACK_URL/api/runner/tasks/$TASK_ID/status"             -H "Authorization: Bearer $RUNNER_CALLBACK_SECRET"             -H "Content-Type: application/json"             -d "{\"status\":\"running\",\"github_run_id\":${{ github.run_id }},\"github_run_url\":\"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\"}" || true
+          BASE="${WORKER_CALLBACK_URL%/}"
+          BODY="{\"status\":\"running\",\"github_run_id\":${GH_RUN_ID},\"github_run_url\":\"${GH_RUN_URL}\"}"
+          HTTP_CODE=$(curl -sS -o /tmp/cb_start.txt -w "%{http_code}" -X POST "$BASE/api/runner/tasks/$TASK_ID/status" \
+            -H "User-Agent: MyChat-Operator-Runner/1.0" \
+            -H "Authorization: Bearer $RUNNER_CALLBACK_SECRET" \
+            -H "Content-Type: application/json" \
+            -d "$BODY" || echo "000")
+          echo "Start status callback HTTP $HTTP_CODE: $(cat /tmp/cb_start.txt 2>/dev/null || true)"
+          LOG_BODY="{\"logs\":[{\"level\":\"info\",\"source\":\"github_actions\",\"message\":\"GitHub Actions run #${GH_RUN_ID} started (${GH_RUN_URL})\"}]}"
+          LOG_CODE=$(curl -sS -o /tmp/cb_start_log.txt -w "%{http_code}" -X POST "$BASE/api/runner/tasks/$TASK_ID/logs" \
+            -H "User-Agent: MyChat-Operator-Runner/1.0" \
+            -H "Authorization: Bearer $RUNNER_CALLBACK_SECRET" \
+            -H "Content-Type: application/json" \
+            -d "$LOG_BODY" || echo "000")
+          echo "Start log callback HTTP $LOG_CODE: $(cat /tmp/cb_start_log.txt 2>/dev/null || true)"
 
       - name: Run autonomous-agent-v3 (synchronized dual timeout)
         id: run_agent
@@ -188,14 +206,23 @@ jobs:
         if: always()
         run: |
           if [ -z "$WORKER_CALLBACK_URL" ] || [ -z "$RUNNER_CALLBACK_SECRET" ]; then
+            echo "WARNING: WORKER_CALLBACK_URL or RUNNER_CALLBACK_SECRET missing; skipping log push."
             exit 0
           fi
           python3 - << 'PY'
-          import json, os, urllib.request
+          import json, os, urllib.request, urllib.error
+
           base = os.environ["WORKER_CALLBACK_URL"].rstrip("/")
           secret = os.environ["RUNNER_CALLBACK_SECRET"]
           tid = os.environ["TASK_ID"]
-          url = f"{base}/api/runner/tasks/{tid}/log"
+          batch_url = f"{base}/api/runner/tasks/{tid}/logs"
+          headers = {
+              "Authorization": f"Bearer {secret}",
+              "Content-Type": "application/json",
+              "User-Agent": "MyChat-Operator-Runner/1.0",
+              "Accept": "application/json",
+          }
+
           lines = []
           for path in ("logs/runner.log", "logs/agent.log"):
               if os.path.exists(path):
@@ -203,37 +230,154 @@ jobs:
                       for ln in f:
                           s = ln.rstrip()
                           if s:
-                              lines.append(s[:1000])
-          for s in lines[-80:]:
-              lvl = "error" if any(k in s.lower() for k in ("error:", "failed", "traceback", "exception")) else "info"
+                              lines.append(s[:1200])
+
+          if not lines:
+              lines = ["No stdout/stderr lines captured in logs/runner.log or logs/agent.log."]
+
+          # Send up to last 150 lines in chunks of 100 via batch /logs endpoint
+          selected = lines[-150:]
+          total_sent = 0
+          for i in range(0, len(selected), 100):
+              chunk = selected[i:i+100]
+              payload_logs = []
+              for s in chunk:
+                  low = s.lower()
+                  if any(k in low for k in ("error:", "failed", "traceback", "exception", "fatal")):
+                      lvl = "error"
+                  elif "warn" in low:
+                      lvl = "warn"
+                  else:
+                      lvl = "info"
+                  payload_logs.append({"level": lvl, "source": "github_actions", "message": s})
               req = urllib.request.Request(
-                  url,
-                  data=json.dumps({"level": lvl, "source": "github_actions", "message": s}).encode("utf-8"),
-                  headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
+                  batch_url,
+                  data=json.dumps({"logs": payload_logs}).encode("utf-8"),
+                  headers=headers,
                   method="POST",
               )
               try:
-                  urllib.request.urlopen(req, timeout=10).read()
-              except Exception:
-                  pass
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      body = resp.read().decode("utf-8", errors="replace")
+                      print(f"Batch log chunk {i//100 + 1} HTTP {resp.status}: {body[:300]}")
+                      total_sent += len(payload_logs)
+              except urllib.error.HTTPError as e:
+                  err_body = e.read().decode("utf-8", errors="replace")
+                  print(f"ERROR: Batch log push HTTP {e.code}: {err_body[:500]}")
+              except Exception as e:
+                  print(f"ERROR: Batch log push failed: {e}")
+
+          print(f"Finished pushing logs: {total_sent}/{len(selected)} lines sent.")
           PY
 
-      - name: Report final status to Worker/Supabase
+      - name: Report final status and outputs to Worker/Supabase
         if: always()
+        env:
+          AGENT_EXIT_CODE: ${{ steps.run_agent.outputs.exit_code }}
+          GH_RUN_ID: ${{ github.run_id }}
+          GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [ -z "$WORKER_CALLBACK_URL" ] || [ -z "$RUNNER_CALLBACK_SECRET" ]; then
+            echo "WARNING: WORKER_CALLBACK_URL or RUNNER_CALLBACK_SECRET missing; skipping final status."
             exit 0
           fi
-          CODE="${{ steps.run_agent.outputs.exit_code || 1 }}"
-          if [ "$CODE" = "0" ]; then
-            STATUS="completed"
-            VERIFIED=true
-          elif [ "$CODE" = "124" ]; then
-            STATUS="timed_out"
-            VERIFIED=false
-          else
-            STATUS="failed"
-            VERIFIED=false
-          fi
-          SUMMARY="autonomous-agent-v3 exited with code $CODE (WF=${WORKFLOW_TIMEOUT_MINUTES}m, Agent=${AGENT_TIMEOUT_SECONDS}s)."
-          curl -fsSL -X POST "$WORKER_CALLBACK_URL/api/runner/tasks/$TASK_ID/status"             -H "Authorization: Bearer $RUNNER_CALLBACK_SECRET"             -H "Content-Type: application/json"             -d "{\"status\":\"$STATUS\",\"result_verified\":$VERIFIED,\"result_summary\":\"$SUMMARY\"}" || true
+          python3 - << 'PY'
+          import json, os, urllib.request, urllib.error
+
+          base = os.environ["WORKER_CALLBACK_URL"].rstrip("/")
+          secret = os.environ["RUNNER_CALLBACK_SECRET"]
+          tid = os.environ["TASK_ID"]
+          raw_code = str(os.environ.get("AGENT_EXIT_CODE", "1")).strip()
+          code = raw_code if raw_code else "1"
+          wf_min = os.environ.get("WORKFLOW_TIMEOUT_MINUTES", "360")
+          agent_sec = os.environ.get("AGENT_TIMEOUT_SECONDS", "21000")
+          run_id = os.environ.get("GH_RUN_ID", "")
+          run_url = os.environ.get("GH_RUN_URL", "")
+
+          if code == "0":
+              status = "completed"
+              verified = True
+          elif code == "124":
+              status = "timed_out"
+              verified = False
+          else:
+              status = "failed"
+              verified = False
+
+          # Collect output file list & text previews from outputs/
+          output_files = []
+          previews = []
+          text_exts = (".md", ".txt", ".json", ".csv", ".log", ".html", ".py", ".js")
+          total_preview = 0
+          max_preview = 3200
+
+          if os.path.isdir("outputs"):
+              for root, _, files in sorted(os.walk("outputs")):
+                  for fn in sorted(files):
+                      full = os.path.join(root, fn)
+                      rel = os.path.relpath(full, ".")
+                      try:
+                          sz = os.path.getsize(full)
+                      except OSError:
+                          sz = 0
+                      output_files.append(f"{rel} ({sz} B)")
+                      if fn.lower().endswith(text_exts) and sz > 0 and total_preview < max_preview:
+                          try:
+                              with open(full, "r", encoding="utf-8", errors="replace") as f:
+                                  content = f.read(max_preview - total_preview).strip()
+                              if content:
+                                  previews.append(f"--- {rel} ---\n{content}")
+                                  total_preview += len(content)
+                          except Exception:
+                              pass
+
+          parts = [f"Exit code: {code} | WF: {wf_min}m / Agent: {agent_sec}s | Run #{run_id}"]
+          if output_files:
+              parts.append("Generated files:\n- " + "\n- ".join(output_files[:20]))
+          else:
+              parts.append("No files were written in outputs/.")
+
+          if previews:
+              parts.append("\nOutput preview:\n" + "\n\n".join(previews))
+
+          err_msg = ""
+          if status != "completed" and os.path.exists("logs/agent.log"):
+              try:
+                  with open("logs/agent.log", "r", encoding="utf-8", errors="replace") as f:
+                      tail = [ln.rstrip() for ln in f if ln.strip()][-10:]
+                  if tail:
+                      err_msg = "\n".join(tail)[:1500]
+              except Exception:
+                  pass
+
+          summary = "\n".join(parts)[:4000]
+          payload = {
+              "status": status,
+              "result_verified": verified,
+              "result_summary": summary,
+              "github_run_url": run_url,
+          }
+          if run_id.isdigit():
+              payload["github_run_id"] = int(run_id)
+          if err_msg:
+              payload["error_message"] = err_msg
+
+          req = urllib.request.Request(
+              f"{base}/api/runner/tasks/{tid}/status",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Authorization": f"Bearer {secret}",
+                  "Content-Type": "application/json",
+                  "User-Agent": "MyChat-Operator-Runner/1.0",
+                  "Accept": "application/json",
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  print(f"Final status callback HTTP {resp.status}: {resp.read().decode('utf-8', errors='replace')[:300]}")
+          except urllib.error.HTTPError as e:
+              print(f"ERROR: Final status callback HTTP {e.code}: {e.read().decode('utf-8', errors='replace')[:500]}")
+          except Exception as e:
+              print(f"ERROR: Final status callback failed: {e}")
+          PY
