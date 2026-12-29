@@ -1,4 +1,4 @@
-"""Multi-provider LLM router for DeepSeek / Gemini / Groq.
+"""Multi-provider LLM router for DeepSeek / OpenRouter / NVIDIA / Gemini / Groq / OpenAI.
 
 * Known model names are used as-is (override with DEEPSEEK_MODEL / GEMINI_MODEL / GROQ_MODEL,
   comma separated, and *_STRONG_MODEL for the "strong" tier).
@@ -26,15 +26,26 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
     "deepseek": dict(kind="openai", base="https://api.deepseek.com", base_env="DEEPSEEK_BASE_URL",
                      env="DEEPSEEK_API_KEY", model_env="DEEPSEEK_MODEL", strong_env="DEEPSEEK_STRONG_MODEL",
                      models=["deepseek-flash", "deepseek-chat"], strong=["deepseek-v4-pro", "deepseek-reasoner"], max_chars=400_000, max_out=8192),
+    "openrouter": dict(kind="openai", base="https://openrouter.ai/api/v1", base_env="OPENROUTER_BASE_URL",
+                       env="OPENROUTER_API_KEY", model_env="OPENROUTER_MODEL", strong_env="OPENROUTER_STRONG_MODEL",
+                       models=["deepseek/deepseek-chat:free", "meta-llama/llama-3.3-70b-instruct:free", "qwen/qwen-2.5-coder-32b-instruct:free"],
+                       strong=["deepseek/deepseek-r1:free", "deepseek/deepseek-chat"], max_chars=200_000, max_out=8192),
+    "nvidia": dict(kind="openai", base="https://integrate.api.nvidia.com/v1", base_env="NVIDIA_BASE_URL",
+                   env="NVIDIA_API_KEY", model_env="NVIDIA_MODEL", strong_env="NVIDIA_STRONG_MODEL",
+                   models=["deepseek-ai/deepseek-v3.1", "meta/llama-3.3-70b-instruct", "qwen/qwen2.5-coder-32b-instruct"],
+                   strong=["deepseek-ai/deepseek-r1", "deepseek-ai/deepseek-v3.1"], max_chars=200_000, max_out=8192),
     "gemini": dict(kind="gemini", base="https://generativelanguage.googleapis.com/v1beta", base_env="GEMINI_BASE_URL",
                    env="GEMINI_API_KEY", model_env="GEMINI_MODEL", strong_env="GEMINI_STRONG_MODEL",
                    models=["gemini-2.5-flash"], strong=["gemini-2.5-pro"], max_chars=1_500_000, max_out=8192),
     "groq": dict(kind="openai", base="https://api.groq.com/openai/v1", base_env="GROQ_BASE_URL",
                  env="GROQ_API_KEY", model_env="GROQ_MODEL", strong_env="GROQ_STRONG_MODEL",
                  models=["llama-3.3-70b-versatile"], strong=[], max_chars=34_000, max_out=6000),
+    "openai": dict(kind="openai", base="https://api.openai.com/v1", base_env="OPENAI_BASE_URL",
+                   env="OPENAI_API_KEY", model_env="OPENAI_MODEL", strong_env="OPENAI_STRONG_MODEL",
+                   models=["gpt-4o-mini"], strong=["gpt-4o"], max_chars=250_000, max_out=8192),
 }
-PRIORITY_FAST = ["deepseek", "gemini", "groq"]
-PRIORITY_STRONG = ["gemini", "deepseek", "groq"]
+PRIORITY_FAST = ["deepseek", "openrouter", "nvidia", "gemini", "groq", "openai"]
+PRIORITY_STRONG = ["gemini", "deepseek", "openrouter", "nvidia", "openai", "groq"]
 
 NOT_CHAT = re.compile(
     r"embed|whisper|tts|audio|speech|imagen|veo|image|guard|moderation|rerank|transcri|dall|aqa|"
@@ -89,6 +100,23 @@ def rank_models(provider: str, names: List[str], tier: str = "fast") -> List[str
         if tier == "strong":
             return sorted(names, key=lambda n: ("vision" in n, "pro" not in n, "reasoner" not in n, n))
         return sorted(names, key=lambda n: ("vision" in n, "reasoner" in n, "pro" in n, n != "deepseek-flash", n))
+    if provider == "openrouter":
+        def score(n: str):
+            nl = n.lower()
+            is_free = 1 if nl.endswith(":free") else 0
+            coder = 3 if ("deepseek" in nl or "qwen" in nl or "coder" in nl) else (2 if "llama-3.3" in nl or "gemini" in nl else 1)
+            if tier == "strong":
+                coder = 4 if ("r1" in nl or "reason" in nl or "pro" in nl) else coder
+            return (is_free, coder, not UNSTABLE.search(nl))
+        return sorted(names, key=score, reverse=True)
+    if provider == "nvidia":
+        def score(n: str):
+            nl = n.lower()
+            pref = 3 if "deepseek" in nl else (2 if "qwen" in nl or "llama-3.3" in nl or "coder" in nl else 1)
+            if tier == "strong":
+                pref = 4 if "r1" in nl or "reason" in nl else pref
+            return (pref, not UNSTABLE.search(nl))
+        return sorted(names, key=score, reverse=True)
     return names
 
 
@@ -143,6 +171,7 @@ class Key:
     models: List[str] = field(default_factory=list)
     strong: List[str] = field(default_factory=list)
     cooldown_until: float = 0.0
+    model_cooldown: Dict[str, float] = field(default_factory=dict)
     disabled: bool = False
     max_chars: int = 10 ** 9
     no_json_mode: set = field(default_factory=set)
@@ -155,7 +184,11 @@ class Key:
 def _headers(key: Key) -> Dict[str, str]:
     if key.kind == "gemini":
         return {"x-goog-api-key": key.secret, "Content-Type": "application/json"}
-    return {"Authorization": f"Bearer {key.secret}", "Content-Type": "application/json"}
+    hdr = {"Authorization": f"Bearer {key.secret}", "Content-Type": "application/json"}
+    if key.provider == "openrouter" or "openrouter.ai" in key.base:
+        hdr["HTTP-Referer"] = "https://github.com/matlabiyt345-cpu/Autonomous-agent-v3"
+        hdr["X-Title"] = "Personal Operator Agent"
+    return hdr
 
 
 def list_models(kind: str, base: str, secret: str, timeout: int = 15) -> Optional[List[str]]:
@@ -200,7 +233,7 @@ class Pool:
             item = item.strip()
             if not item:
                 continue
-            m = re.match(r"^(gemini|groq|deepseek)\s*[:=]\s*(\S+)$", item, re.I)
+            m = re.match(r"^(gemini|groq|deepseek|openrouter|nvidia|openai)\s*[:=]\s*(\S+)$", item, re.I)
             if m:
                 raw.append((m.group(1).lower(), None, m.group(2)))
             elif "|" in item and item.lower().startswith("http"):
@@ -232,6 +265,12 @@ class Pool:
                 order = ["groq", "gemini", "deepseek"]
                 if secret.startswith("AIza"):
                     order = ["gemini", "groq", "deepseek"]
+                elif secret.startswith("sk-or-"):
+                    order = ["openrouter"]
+                elif secret.startswith("nvapi-"):
+                    order = ["nvidia"]
+                elif secret.startswith("gsk_"):
+                    order = ["groq", "deepseek", "gemini"]
                 elif secret.startswith("sk-"):
                     order = ["deepseek", "groq", "gemini"]
                 for cand in order:
@@ -298,6 +337,8 @@ class Pool:
             base = ["groq", "gemini", "deepseek"]
         elif self.mode == "strong":
             base = list(PRIORITY_STRONG)
+        elif self.mode in ("router", "all"):
+            base = list(PRIORITY_STRONG if tier == "strong" else PRIORITY_FAST)
         return base + [p for p in {k.provider for k in self.keys} if p not in base]
 
     def candidates(self, tier: str, prompt_chars: int) -> List[Tuple[Key, str]]:
@@ -316,7 +357,8 @@ class Pool:
                     continue
                 names = (k.strong if tier == "strong" and k.strong else k.models) or k.strong
                 for m in names[:2]:
-                    out.append((k, m))
+                    if k.model_cooldown.get(m, 0.0) <= now:
+                        out.append((k, m))
         return out
 
     # ---------- calling ----------
@@ -365,107 +407,4 @@ class Pool:
             else:
                 text = data["choices"][0]["message"]["content"] or ""
                 key.tokens += int(data.get("usage", {}).get("total_tokens", 0))
-        except (KeyError, IndexError, TypeError):
-            raise LLMError(f"empty/blocked response: {str(data)[:200]}")
-        if not text.strip():
-            raise LLMError("empty response")
-        return text
-
-    def _penalize(self, key: Key, model: str, err: Exception) -> str:
-        key.fails += 1
-        if isinstance(err, _HTTP):
-            s, body = err.status, err.body.lower()
-            if s in (401, 403) or "api key not valid" in body or "invalid api key" in body or "api_key_invalid" in body:
-                key.disabled = True
-                return "auth"
-            if s == 400 and ("thinking" in body or "reasoning_effort" in body):
-                key.no_thinking_param = True
-                return "thinking-param"
-            if s == 400 and "response_format" in body or (s == 400 and "json" in body and "mode" in body):
-                key.no_json_mode.add(model)
-                return "json-mode"
-            if s == 404 or (s == 400 and "model" in body and ("not found" in body or "does not exist" in body or "decommission" in body)):
-                for lst in (key.models, key.strong):
-                    if model in lst:
-                        lst.remove(model)
-                return "model"
-            if s == 413 or "too large" in body or "context length" in body or "reduce your message" in body:
-                key.max_chars = int(key.max_chars * 0.6) if key.max_chars < 10 ** 9 else 60_000
-                return "size"
-            if s == 429:
-                if "per day" in body or "daily" in body or "perday" in body:
-                    key.cooldown_until = time.time() + 3600
-                    return "daily-quota"
-                wait = 20.0
-                try:
-                    wait = float(err.retry_after) if err.retry_after else wait
-                except ValueError:
-                    pass
-                m = re.search(r"retry in ([\d.]+)s", body)
-                wait = float(m.group(1)) + 1 if m else wait
-                key.cooldown_until = time.time() + min(max(wait, 5.0), 90.0)
-                return "rate"
-            key.cooldown_until = time.time() + 5
-            return "server"
-        key.cooldown_until = time.time() + 3
-        return "net"
-
-    def complete_json(self, system: str, history: List[Dict[str, str]], tier: str = "fast",
-                      validate: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
-                      max_wait: float = 120.0) -> Dict[str, Any]:
-        if not self.keys:
-            raise LLMError("No usable API key. Set DEEPSEEK_API_KEY / GEMINI_API_KEY / GROQ_API_KEY "
-                           "(or API_KEYS for keys of unknown provider).")
-        msgs = normalize_messages(history)
-        chars = len(system) + sum(len(m["content"]) for m in msgs)
-        deadline = time.time() + max_wait
-        errors: List[str] = []
-        attempts = 0
-        while attempts < 10 and time.time() < deadline:
-            cands = self.candidates(tier, chars)
-            if not cands:
-                alive = [k for k in self.keys if not k.disabled]
-                if not alive:
-                    break
-                soonest = min((k.cooldown_until for k in alive if chars <= k.max_chars), default=0)
-                if soonest <= time.time() and all(chars > k.max_chars for k in alive):
-                    # prompt too large for every key: let the biggest-context key try anyway
-                    biggest = max(alive, key=lambda k: k.max_chars)
-                    biggest.max_chars = chars + 1
-                    continue
-                time.sleep(min(max(soonest - time.time(), 1.0), 20.0))
-                continue
-            key, model = cands[0]
-            attempts += 1
-            local = list(msgs)
-            for retry in range(2):
-                try:
-                    text = self._call(key, model, system, local)
-                    obj = extract_json(text)
-                    problem = validate(obj) if validate else None
-                    if problem:
-                        raise ValueError(problem)
-                    return obj
-                except ValueError as exc:                     # bad JSON / invalid decision
-                    errors.append(f"{key.label}/{model}: {exc}")
-                    local = local + [{"role": "assistant", "content": "(invalid)"},
-                                     {"role": "user", "content": f"INVALID RESPONSE: {exc}. Reply with ONE valid JSON "
-                                                                 "object only, following the protocol."}]
-                    local = normalize_messages(local)
-                    continue
-                except Exception as exc:
-                    kind = self._penalize(key, model, exc)
-                    errors.append(f"{key.label}/{model}: {kind}: {str(exc)[:120]}")
-                    break
-            else:
-                key.cooldown_until = max(key.cooldown_until, time.time() + 2)
-        raise LLMError("All providers failed: " + " | ".join(errors[-6:]))
-
-    def usage_report(self) -> str:
-        return ", ".join(f"{k.label}: {k.calls} calls/{k.fails} fails/{k.tokens} tok" for k in self.keys) or "no keys"
-
-
-class _HTTP(Exception):
-    def __init__(self, status: int, body: str, retry_after: Optional[str] = None):
-        super().__init__(f"HTTP {status}: {body[:160]}")
-        self.status, self.body, self.retry_after = status, body, retry_after
+        except (KeyError, IndexError, TypeE
