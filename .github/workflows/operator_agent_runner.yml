@@ -166,6 +166,8 @@ jobs:
 
           timeout --signal=TERM --kill-after=30 "$AGENT_SEC"             python -u -m agent.entry 2>&1 | tee -a logs/agent.log
           EXIT_CODE=${PIPESTATUS[0]}
+          mkdir -p /tmp/op_logs
+          cp -f logs/runner.log logs/agent.log /tmp/op_logs/ 2>/dev/null || true
           echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
           exit "$EXIT_CODE"
 
@@ -230,8 +232,13 @@ jobs:
           }
 
           lines = []
-          for path in ("logs/runner.log", "logs/agent.log"):
-              if os.path.exists(path):
+          seen_names = set()
+          for path in ("/tmp/op_logs/runner.log", "/tmp/op_logs/agent.log", "logs/runner.log", "logs/agent.log"):
+              name = os.path.basename(path)
+              if name in seen_names:
+                  continue
+              if os.path.exists(path) and os.path.getsize(path) > 0:
+                  seen_names.add(name)
                   with open(path, "r", encoding="utf-8", errors="replace") as f:
                       for ln in f:
                           s = ln.rstrip()
