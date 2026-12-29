@@ -407,4 +407,124 @@ class Pool:
             else:
                 text = data["choices"][0]["message"]["content"] or ""
                 key.tokens += int(data.get("usage", {}).get("total_tokens", 0))
-        except (KeyError, IndexError, TypeE
+        except (KeyError, IndexError, TypeError):
+            raise LLMError(f"empty/blocked response: {str(data)[:200]}")
+        if not text.strip():
+            raise LLMError("empty response")
+        return text
+
+    def _penalize(self, key: Key, model: str, err: Exception) -> str:
+        key.fails += 1
+        if isinstance(err, _HTTP):
+            s, body = err.status, err.body.lower()
+            if s in (401, 403) or "api key not valid" in body or "invalid api key" in body or "api_key_invalid" in body:
+                key.disabled = True
+                return "auth"
+            if s == 400 and ("thinking" in body or "reasoning_effort" in body):
+                key.no_thinking_param = True
+                return "thinking-param"
+            if (
+                (s == 400 and "response_format" in body)
+                or (s == 400 and "json" in body and "mode" in body)
+                or (s == 400 and ("failed to validate json" in body or "json_validate_failed" in body))
+            ):
+                key.no_json_mode.add(model)
+                key.model_cooldown[model] = time.time() + 1.0
+                return "json-mode"
+            if s == 404 or (s == 400 and "model" in body and ("not found" in body or "does not exist" in body or "decommission" in body)):
+                for lst in (key.models, key.strong):
+                    if model in lst:
+                        lst.remove(model)
+                return "model"
+            if s == 413 or "too large" in body or "context length" in body or "reduce your message" in body:
+                key.max_chars = int(key.max_chars * 0.6) if key.max_chars < 10 ** 9 else 60_000
+                return "size"
+            if s == 429:
+                if "per day" in body or "daily" in body or "perday" in body:
+                    key.cooldown_until = time.time() + 3600
+                    return "daily-quota"
+                wait = 20.0
+                try:
+                    wait = float(err.retry_after) if err.retry_after else wait
+                except ValueError:
+                    pass
+                m = re.search(r"retry in ([\d.]+)s", body)
+                wait = float(m.group(1)) + 1 if m else wait
+                key.model_cooldown[model] = time.time() + min(max(wait, 5.0), 90.0)
+                return "rate"
+            # Per-model cooldown on 5xx (e.g. gemini-3.8-flash HTTP 503) so sibling models run immediately
+            key.model_cooldown[model] = time.time() + (30.0 if s in (502, 503, 504) else 10.0)
+            return "server"
+        key.cooldown_until = time.time() + 3
+        return "net"
+
+    def complete_json(self, system: str, history: List[Dict[str, str]], tier: str = "fast",
+                      validate: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
+                      max_wait: float = 120.0) -> Dict[str, Any]:
+        if not self.keys:
+            raise LLMError("No usable API key. Set DEEPSEEK_API_KEY / OPENROUTER_API_KEY / NVIDIA_API_KEY / GEMINI_API_KEY / GROQ_API_KEY / OPENAI_API_KEY "
+                           "(or API_KEYS for keys of unknown provider).")
+        msgs = normalize_messages(history)
+        chars = len(system) + sum(len(m["content"]) for m in msgs)
+        deadline = time.time() + max_wait
+        errors: List[str] = []
+        attempts = 0
+        while attempts < 10 and time.time() < deadline:
+            cands = self.candidates(tier, chars)
+            if not cands:
+                alive = [k for k in self.keys if not k.disabled]
+                if not alive:
+                    break
+                waits = []
+                for k in alive:
+                    if chars > k.max_chars:
+                        continue
+                    if k.cooldown_until > time.time():
+                        waits.append(k.cooldown_until)
+                    else:
+                        names = (k.strong if tier == "strong" and k.strong else k.models) or k.strong
+                        m_waits = [k.model_cooldown.get(m, 0.0) for m in names[:2] if k.model_cooldown.get(m, 0.0) > time.time()]
+                        if m_waits:
+                            waits.append(min(m_waits))
+                soonest = min(waits, default=0)
+                if soonest <= time.time() and all(chars > k.max_chars for k in alive):
+                    # prompt too large for every key: let the biggest-context key try anyway
+                    biggest = max(alive, key=lambda k: k.max_chars)
+                    biggest.max_chars = chars + 1
+                    continue
+                time.sleep(min(max(soonest - time.time(), 1.0), 20.0))
+                continue
+            key, model = cands[0]
+            attempts += 1
+            local = list(msgs)
+            for retry in range(2):
+                try:
+                    text = self._call(key, model, system, local)
+                    obj = extract_json(text)
+                    problem = validate(obj) if validate else None
+                    if problem:
+                        raise ValueError(problem)
+                    return obj
+                except ValueError as exc:                     # bad JSON / invalid decision
+                    errors.append(f"{key.label}/{model}: {exc}")
+                    local = local + [{"role": "assistant", "content": "(invalid)"},
+                                     {"role": "user", "content": f"INVALID RESPONSE: {exc}. Reply with ONE valid JSON "
+                                                                 "object only, following the protocol."}]
+                    local = normalize_messages(local)
+                    continue
+                except Exception as exc:
+                    kind = self._penalize(key, model, exc)
+                    errors.append(f"{key.label}/{model}: {kind}: {str(exc)[:120]}")
+                    break
+            else:
+                key.cooldown_until = max(key.cooldown_until, time.time() + 2)
+        raise LLMError("All providers failed: " + " | ".join(errors[-6:]))
+
+    def usage_report(self) -> str:
+        return ", ".join(f"{k.label}: {k.calls} calls/{k.fails} fails/{k.tokens} tok" for k in self.keys) or "no keys"
+
+
+class _HTTP(Exception):
+    def __init__(self, status: int, body: str, retry_after: Optional[str] = None):
+        super().__init__(f"HTTP {status}: {body[:160]}")
+        self.status, self.body, self.retry_after = status, body, retry_after
