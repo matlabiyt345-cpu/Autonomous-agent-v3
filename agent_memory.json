@@ -5,7 +5,8 @@
     "Always run visual_check after rendering any video or image output.",
     "Failed: LLM providers unavailable: All providers failed: custom#1/fastino/gliner2-pii: net: HTTPSConnectionPool(host='integrate.api.nvidia.com', port=443): Re",
     "Failed: LLM providers unavailable: All providers failed: gemini#1/gemini-3.8-flash: server: HTTP 503: {\n  \"error\": {\n    \"code\": 503,\n    \"message\": \"This mod",
-    "Failed: LLM providers unavailable: All providers failed: groq#1/openai/gpt-oss-120b: rate: HTTP 429: {\"error\":{\"message\":\"Rate limit reached for model `openai"
+    "Failed: LLM providers unavailable: All providers failed: groq#1/openai/gpt-oss-120b: rate: HTTP 429: {\"error\":{\"message\":\"Rate limit reached for model `openai",
+    "Failed: Time budget exhausted."
   ],
   "runs": [
     {
@@ -31,6 +32,12 @@
       "task": "Create 10sec shorts for YouTube using three.js",
       "status": "failed",
       "summary": "LLM providers unavailable: All providers failed: groq#1/openai/gpt-oss-120b: rate: HTTP 429: {\"error\":{\"message\":\"Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01m9hzszgwekasn5n | gemini#1/gemini-3.8-f"
+    },
+    {
+      "timestamp": "2026-12-29T11:12:40Z",
+      "task": "Ek 15-second vertical 9:16 (1080x1920, 30 fps) horror teaser video Python + Pillow + FFmpeg se banao.\nTopic: \"Raat 3 Baje Darwaze Pe Dastak\"\n3 scenes with dark ",
+      "status": "failed",
+      "summary": "Time budget exhausted."
     }
   ]
 }
